@@ -2,6 +2,8 @@ import unittest
 import inspect
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -366,12 +368,54 @@ class PluginSystemV2Tests(unittest.TestCase):
         self.assertIn("window.emotePlayer = candidatePlayer;", source)
         self.assertIn("window.emotePlayer = previousPlayer;", source)
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for renderer behavior tests")
     def test_renderer_releases_candidate_and_previous_player(self):
-        renderer_path = Path(__file__).resolve().parents[1] / "emote_widget" / "web_frontend" / "js" / "core_renderer.js"
-        source = renderer_path.read_text(encoding="utf-8")
+        tests = Path(__file__).with_name("test_renderer_lifecycle.js")
+        result = subprocess.run(
+            ["node", "--test", str(tests)],
+            capture_output=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-        self.assertIn("candidatePlayer.destroy();", source)
-        self.assertIn("previousPlayer.destroy();", source)
+    def test_controller_ignores_superseded_preparation_and_queues_during_commit(self):
+        from unittest.mock import patch
+
+        from emote_widget.core import controller as controller_module
+        from emote_widget.core.controller import EmoteController
+
+        class Adapter:
+            def __init__(self):
+                self.scripts = []
+
+            def register_python_bridge(self, bridge, name):
+                pass
+
+            def run_javascript(self, script):
+                self.scripts.append(script)
+
+        with tempfile.TemporaryDirectory() as plugin_dir, patch.object(
+            controller_module, "resolve_resource_url", side_effect=lambda model, _: f"emote:///{model}"
+        ):
+            adapter = Adapter()
+            controller = EmoteController(adapter, plugin_dir=plugin_dir)
+            controller.get_variables = lambda callback: callback([])
+            controller.load_model("a.psb")
+            first = controller._active_load_id
+            controller.load_model("b.psb")
+            second = controller._active_load_id
+
+            controller._bridge.on_model_load_prepared(first)
+            self.assertTrue(any("cancelModelLoad" in script and first in script for script in adapter.scripts))
+            self.assertNotIn(f'commitModelLoad("{first}");', adapter.scripts)
+            controller._bridge.on_model_load_prepared(second)
+            self.assertIn(f'commitModelLoad("{second}");', adapter.scripts)
+
+            controller.load_model("c.psb")
+            self.assertEqual(controller._active_load_id, second)
+            self.assertFalse(any("emote:///c.psb" in script for script in adapter.scripts))
+            controller._bridge.on_model_load_succeeded(second, '{"timelines":["idle"]}')
+            self.assertEqual(controller.current_model_filename, "b.psb")
+            self.assertTrue(any("emote:///c.psb" in script for script in adapter.scripts))
 
     def test_renderer_marks_player_commit_before_callback_can_fail(self):
         """桥接回调异常时，不能把已经提交的新 player 当成旧事务回滚。"""
