@@ -206,6 +206,8 @@ class EmoteController(QObject):
         self._player_is_ready: bool = False
         self._model_state: str = "idle"
         self._active_load_id: Optional[str] = None
+        self._queued_model_path: Optional[str] = None
+        self._introspection_callback: Optional[Callable[[Any], None]] = None
         self._requested_model_filename: Optional[str] = None
         self._active_health_report: Optional[Dict[str, Any]] = None
         self._previous_model_snapshot: Optional[_ModelSnapshot] = None
@@ -237,6 +239,7 @@ class EmoteController(QObject):
         self._bridge.on_character_hovered_signal.connect(self.on_character_hovered)
         
         self._bridge.player_ready_signal.connect(self._on_player_ready_handler)
+        self._bridge.model_load_prepared_signal.connect(self._on_model_load_prepared)
         self._bridge.model_load_succeeded_signal.connect(self._on_model_load_succeeded)
         self._bridge.model_load_failed_signal.connect(self._on_model_load_failed)
         self._bridge.query_result_signal.connect(self._handle_query_result)
@@ -420,7 +423,7 @@ class EmoteController(QObject):
         Args:
             js_code (str): 要执行的 JavaScript 代码片段。
         """
-        if self._model_state in {"validating", "loading", "introspecting", "failed", "recovering"}:
+        if self._model_state in {"validating", "loading", "committing", "introspecting", "failed", "recovering"}:
             logger.debug(f"模型状态为 {self._model_state}，指令已拒绝: {js_code[:50]}...")
             return
         if not self._player_is_ready:
@@ -611,6 +614,10 @@ class EmoteController(QObject):
         logger.info("正在执行模型自省...")
         
         def on_variables_received(raw_variable_list: Any) -> None:
+            if self._introspection_callback is not on_variables_received:
+                return
+            self._introspection_callback = None
+            self._load_timeout_timer.stop()
             if not raw_variable_list:
                 logger.warning("未能获取变量列表，自省失败。将使用空映射。")
                 self.variable_map = {}
@@ -644,7 +651,10 @@ class EmoteController(QObject):
                 "model": self.current_model_filename,
             })
             self._check_if_all_ready()
+            self._start_queued_model_load()
 
+        self._introspection_callback = on_variables_received
+        self._load_timeout_timer.start(15000)
         self.get_variables(on_variables_received)
 
     def find_param_by_usage(self, usage_tag: str) -> Optional[bound_params.BoundMapItem]:
@@ -673,6 +683,12 @@ class EmoteController(QObject):
             3. 调用所有已加载插件的 cleanup 方法。
             4. 停止任务调度器。
         """
+        if self._active_load_id and self._model_state in {"loading", "committing"}:
+            self._cancel_render_candidate(self._active_load_id)
+        self._load_timeout_timer.stop()
+        self._active_load_id = None
+        self._queued_model_path = None
+        self._introspection_callback = None
         logger.info("EmoteController: 开始清理资源...")
         event_bus.emit("controller.cleanup", {
             "model": self.current_model_filename,
@@ -825,18 +841,27 @@ class EmoteController(QObject):
         Args:
             path_or_name (str): 模型文件的名称或路径 (例如 "chara.psb")。
         """
+        # 一旦授权接管，等前端确认并完成自省，再处理最后一个排队请求。
+        if self._model_state in {"committing", "introspecting"}:
+            self._queued_model_path = path_or_name
+            return
+        self._queued_model_path = None
         load_id = str(uuid.uuid4())
-        self._previous_model_snapshot = None
-        if self.current_model_filename is not None:
-            self._previous_model_snapshot = {
-                "filename": self.current_model_filename,
-                "player_ready": self._player_is_ready,
-                "state": self._model_state,
-                "variable_map": self.variable_map,
-                "mouth_param_info": self.mouth_param_info,
-                "health_report": self._active_health_report,
-            }
-            self._command_queue.clear()
+        if self._model_state in {"validating", "loading"}:
+            if self._active_load_id:
+                self._cancel_render_candidate(self._active_load_id)
+        else:
+            self._previous_model_snapshot = None
+            if self.current_model_filename is not None:
+                self._previous_model_snapshot = {
+                    "filename": self.current_model_filename,
+                    "player_ready": self._player_is_ready,
+                    "state": self._model_state,
+                    "variable_map": self.variable_map,
+                    "mouth_param_info": self.mouth_param_info,
+                    "health_report": self._active_health_report,
+                }
+                self._command_queue.clear()
         for callback in list(self._pending_queries.values()):
             try:
                 callback(None)
@@ -851,6 +876,8 @@ class EmoteController(QObject):
         self.variable_map = {}
         self.mouth_param_info = None
         event_bus.emit("model.before_load", {"path": path_or_name, "load_id": load_id})
+        if self._active_load_id != load_id:
+            return
         
         try:
             model_url = resolve_resource_url(path_or_name, 'models')
@@ -874,6 +901,8 @@ class EmoteController(QObject):
                     "path": path_or_name, "load_id": load_id, "issues": warnings,
                 })
 
+        if self._active_load_id != load_id:
+            return
         self._model_state = "loading"
         logger.info(f"加载模型 URL: {model_url}")
         safe_url = json.dumps(model_url)
@@ -881,18 +910,38 @@ class EmoteController(QObject):
         self._load_timeout_timer.start(15000)
         self.view_adapter.run_javascript(f"loadNewModel({safe_url}, {safe_id});")
 
+    def _cancel_render_candidate(self, load_id: str) -> None:
+        self.view_adapter.run_javascript(
+            f"if (typeof window.cancelModelLoad === 'function') window.cancelModelLoad({json.dumps(load_id)});"
+        )
+
+    def _start_queued_model_load(self) -> None:
+        path, self._queued_model_path = self._queued_model_path, None
+        if path is not None:
+            self.load_model(path)
+
+    def _on_model_load_prepared(self, load_id: str) -> None:
+        if load_id != self._active_load_id or self._model_state != "loading":
+            return
+        self._model_state = "committing"
+        self.view_adapter.run_javascript(f"commitModelLoad({json.dumps(load_id)});")
+
     def _on_model_load_timeout(self) -> None:
-        if self._model_state == "loading" and self._active_load_id:
+        if self._model_state == "introspecting" and self._introspection_callback is not None:
+            self._introspection_callback(None)
+        elif self._model_state in {"loading", "committing"} and self._active_load_id:
+            self._cancel_render_candidate(self._active_load_id)
             self._fail_model_load(
                 self._requested_model_filename or "", "MODEL_LOAD_TIMEOUT",
-                "模型加载超过 15 秒，已取消等待", False,
+                "模型加载超过 15 秒，已取消等待", self._model_state == "committing",
             )
 
     def _on_model_load_succeeded(self, load_id: str, payload_json: str) -> None:
-        if load_id != self._active_load_id or self._model_state != "loading":
+        if load_id != self._active_load_id or self._model_state not in {"loading", "committing"}:
             logger.debug(f"忽略过期模型成功回调: {load_id}")
             return
         self._load_timeout_timer.stop()
+        self._model_state = "committing"
         try:
             payload: Any = json.loads(payload_json) if payload_json else {}
         except (TypeError, ValueError):
@@ -918,7 +967,7 @@ class EmoteController(QObject):
     def _on_model_load_failed(
         self, load_id: str, code: str, message: str, stack: str, fatal: bool
     ) -> None:
-        if load_id != self._active_load_id:
+        if load_id != self._active_load_id or self._model_state not in {"loading", "committing"}:
             logger.debug(f"忽略过期模型失败回调: {load_id}")
             return
         if stack:
@@ -945,6 +994,7 @@ class EmoteController(QObject):
             "path": path, "load_id": self._active_load_id, "reason": code,
             "error": message, "fatal": fatal,
         })
+        self._start_queued_model_load()
 
     @Slot()
     def save_bindings(self) -> None:

@@ -32,6 +32,7 @@ class PythonApiBridge(QObject):
     player_ready_signal = Signal(list)
     """当 JS 端模型加载就绪时发射。参数: timelines (list[str])"""
 
+    model_load_prepared_signal = Signal(str)
     model_load_succeeded_signal = Signal(str, str)
     model_load_failed_signal = Signal(str, str, str, str, bool)
 
@@ -75,6 +76,10 @@ class PythonApiBridge(QObject):
         """
         logger.info(f"--> [Bridge] on_player_ready called. Timelines count: {len(timelines)}")
         self.player_ready_signal.emit(timelines)
+
+    @Slot(str)
+    def on_model_load_prepared(self, load_id: str) -> None:
+        self.model_load_prepared_signal.emit(load_id)
 
     @Slot(str, str)
     def on_model_load_succeeded(self, load_id: str, payload_json: str) -> None:

@@ -38,6 +38,7 @@ window.isMirrored = false;
 
 // Internal state
 let resizeTimeout = null;
+let pendingModelLoad = null;
 window.modelLoadState = 'idle';
 window.emoteRuntimeFatal = false;
 
@@ -90,8 +91,33 @@ window.setRenderQuality = function(mode) {
  * 加载新模型。
  * @param {string} modelUrl - 模型的 emote:// URL
  */
+function releaseModelPlayer(player) {
+    if (!player) return;
+    try {
+        player.destroy();
+    } catch (error) {
+        console.error('[Render] Failed to release player resources', error);
+    }
+}
+
+window.cancelModelLoad = function(loadId) {
+    if (!pendingModelLoad || pendingModelLoad.id !== loadId) return;
+    const request = pendingModelLoad;
+    pendingModelLoad = null;
+    request.approve?.(false);
+    window.modelLoadState = window.emotePlayer ? 'ready' : 'idle';
+    releaseModelPlayer(request.player);
+};
+
+window.commitModelLoad = function(loadId) {
+    if (pendingModelLoad && pendingModelLoad.id === loadId) pendingModelLoad.approve?.(true);
+};
+
 window.loadNewModel = async function(modelUrl, loadId) {
     console.log(`JS: Received command, loading model URL: '${modelUrl}'`);
+    if (pendingModelLoad) window.cancelModelLoad(pendingModelLoad.id);
+    const request = { id: loadId, approve: null, player: null };
+    pendingModelLoad = request;
     const previousPlayer = window.emotePlayer;
     let candidatePlayer = null;
     // 提交后，后续桥接通知即使抛错也不能把已提交的实例回滚并销毁。
@@ -123,13 +149,13 @@ window.loadNewModel = async function(modelUrl, loadId) {
             
             // Initialize EmotePlayer runtime
             EmotePlayer.createRenderCanvas(w, h);
-            candidatePlayer = new EmotePlayer(canvas);
-        } else {
-            candidatePlayer = new EmotePlayer(canvas);
         }
+        candidatePlayer = new EmotePlayer(canvas, { autoRegister: false });
+        request.player = candidatePlayer;
 
         // Load data asynchronously
         await candidatePlayer.promiseLoadDataFromURL(modelUrl);
+        if (pendingModelLoad !== request) return;
 
         // Re-attach listeners (e.g., sync dialog position when model moves)
         if (typeof window.debouncedUpdateDialogPosition === 'function') {
@@ -145,14 +171,25 @@ window.loadNewModel = async function(modelUrl, loadId) {
         if (!window.py_api && window.bridgeReadyPromise) {
             await window.bridgeReadyPromise; 
         }
+        if (pendingModelLoad !== request) return;
 
+        // Python 确认请求仍有效后，候选播放器才能替换当前播放器。
+        if (typeof window.py_api?.on_model_load_prepared === 'function') {
+            const approved = await new Promise(resolve => {
+                request.approve = resolve;
+                window.py_api.on_model_load_prepared(loadId);
+            });
+            if (!approved || pendingModelLoad !== request) return;
+        }
+
+        // 只切换本 Controller 选中的实例，设备上的其他 Player 独立存在。
+        previousPlayer?.setRenderingEnabled(false);
+        candidatePlayer.setRenderingEnabled(true);
         window.emotePlayer = candidatePlayer;
         window.modelLoadState = 'ready';
         playerCommitted = true;
-        // 提交候选实例后再释放旧实例，避免切换期间短暂没有可用 player。
-        if (previousPlayer && previousPlayer !== candidatePlayer) {
-            previousPlayer.destroy();
-        }
+        pendingModelLoad = null;
+        releaseModelPlayer(previousPlayer);
         if (window.py_api && typeof window.py_api.on_model_load_succeeded === 'function') {
             window.py_api.on_model_load_succeeded(loadId, JSON.stringify({ timelines }));
         } else if (window.py_api && typeof window.py_api.on_player_ready === 'function') {
@@ -160,33 +197,29 @@ window.loadNewModel = async function(modelUrl, loadId) {
         }
         
     } catch (err) {
+        if (playerCommitted) {
+            if (typeof window.handleJsError === 'function') window.handleJsError(err, 'model load notification');
+            return;
+        }
+        if (pendingModelLoad !== request) return;
+        pendingModelLoad = null;
         const message = (err && err.message) ? err.message : String(err || 'Unknown model load error');
         const stack = (err && err.stack) ? err.stack : '';
         const fatal = /abort(?:\(\d*\))?|fatal state|EmotePlayer_Initialize/i.test(message + '\n' + stack);
         const code = fatal ? 'WASM_ABORT' : 'MODEL_RUNTIME_LOAD_FAILED';
-        if (playerCommitted) {
-            // 模型已经成功提交；这里只报告桥接层异常，绝不销毁 active player。
-            window.modelLoadState = 'ready';
-            window.emoteRuntimeFatal = false;
-        } else if (!fatal) {
+        releaseModelPlayer(candidatePlayer);
+        if (!fatal) {
             // 非致命模型错误不应摧毁当前可用的 player。
             // Controller 会恢复旧模型的 Python 状态；这里保持实例和 ready 状态，
             // 这样后续正常模型仍可继续加载。
             window.modelLoadState = 'ready';
             window.emoteRuntimeFatal = false;
             window.emotePlayer = previousPlayer;
-            if (candidatePlayer && candidatePlayer !== previousPlayer) {
-                candidatePlayer.destroy();
-            }
+            previousPlayer?.setRenderingEnabled(true);
         } else {
             window.modelLoadState = 'fatal';
             window.emoteRuntimeFatal = true;
-            if (previousPlayer) {
-                previousPlayer.destroy();
-            }
-            if (candidatePlayer && candidatePlayer !== previousPlayer) {
-                candidatePlayer.destroy();
-            }
+            releaseModelPlayer(previousPlayer);
             window.emotePlayer = null;
         }
         if (window.py_api && typeof window.py_api.on_model_load_failed === 'function') {
@@ -194,6 +227,8 @@ window.loadNewModel = async function(modelUrl, loadId) {
         } else if (typeof window.handleJsError === 'function') {
             window.handleJsError(err, `loadNewModel('${modelUrl}')`);
         }
+    } finally {
+        if (!playerCommitted) releaseModelPlayer(candidatePlayer);
     }
 }
 
