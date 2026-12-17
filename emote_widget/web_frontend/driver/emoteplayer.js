@@ -188,6 +188,18 @@ class EmoteDevice
         // --- 修改结束 ---
         return true;
     }
+
+    // 释放设备级 native/WebGL 资源；由 releaseDevice 在引用计数归零时调用。
+    destroy() {
+        if (this.animating) {
+            this.animating = false;
+            cancelAnimationFrame(this.requestId);
+        }
+        this.playerList = [];
+        if (typeof EmoteDevice_Finish === 'function') {
+            EmoteDevice_Finish();
+        }
+    }
     
     // --- 修改开始 ---
     onResize(width, height) {
@@ -275,12 +287,15 @@ class EmoteDevice
     }
 
     registerPlayer(player) {
+        if (this.playerList.includes(player)) return;
         this.playerList.push(player);
         this.invalidateAnimation();
     }
 
     unregisterPlayer(player) {
-        this.playerList.splice(this.playerList.indexOf(player), 1);
+        const index = this.playerList.indexOf(player);
+        if (index === -1) return;
+        this.playerList.splice(index, 1);
         this.checkCanvasHide(player.canvas);
         this.invalidateAnimation();
     }
@@ -451,17 +466,25 @@ class EmoteDevice
 
 class EmotePlayer
 {
-    constructor(canvas = null) {
+    constructor(canvas = null, { autoRegister = true } = {}) {
         this._canvas = canvas;
         this.playerId = null;
         this.initialized = false;
+        // destroy() 可能由加载失败、切换模型和页面销毁多个路径调用，因此必须幂等。
+        this._destroyed = false;
+        this._renderingEnabled = autoRegister;
         this.initMembers();
         EmotePlayer.requireDevice();
     }
 
     destroy() {
-        unloadData();
-        EmotePlayer.releaseDevice();
+        if (this._destroyed) return;
+        this._destroyed = true;
+        try {
+            this.unloadData();
+        } finally {
+            EmotePlayer.releaseDevice();
+        }
     }
 
     initMembers() {
@@ -558,20 +581,26 @@ class EmotePlayer
     // --- 修改结束 ---
 
     get needsDrawing() {
-        return this.initialized;
+        return this.initialized && this._renderingEnabled && !this._destroyed;
+    }
+
+    // 模型准备与加入设备渲染列表是两个独立步骤。
+    setRenderingEnabled(enabled) {
+        if (this._destroyed) return;
+        this._renderingEnabled = enabled;
+        this.invalidateDrawing();
     }
 
     invalidateDrawing() {
         const needs = this.needsDrawing;
-        if (this.registered != needs) {
-            if (needs) {
-                EmotePlayer.device.registerPlayer(this);
-                this.onRegister();
-            } else {
-                this.onUnregsiter();
-                EmotePlayer.device.unregisterPlayer(this);
-            }
-            this.registered = needs;
+        if (this.registered === needs) return;
+        this.registered = needs;
+        if (needs) {
+            EmotePlayer.device.registerPlayer(this);
+            this.onRegister();
+        } else {
+            EmotePlayer.device.unregisterPlayer(this);
+            this.onUnregsiter();
         }
     }
 
@@ -734,19 +763,23 @@ class EmotePlayer
     }
 
     unloadData() {
-        if (! this.initialized)
-            return;
-        EmotePlayer_Finish(this.playerId);
+        const playerId = this.playerId;
         this.playerId = null;
         this.initialized = false;
         this.clearVariableList();
         this.clearMainTimelineLabels();
         this.clearDiffTimelineLabels();
         this.clearCharaProfile();
-        this.invalidateDrawing();
+        try {
+            this.invalidateDrawing();
+        } finally {
+            if (playerId !== null) EmotePlayer_Finish(playerId);
+        }
     }
 
     loadData(...files) {
+        // 网络结果可能在候选取消并销毁后才返回。
+        if (this._destroyed) return;
         files = Array.prototype.concat.apply([], files);
         this.unloadData();
         this.playerId = EmotePlayer_Initialize(files);
@@ -1389,13 +1422,21 @@ EmotePlayer.createRenderCanvas = (width, height) => {
 }
 
 EmotePlayer.requireDevice = () => {
-    if (EmotePlayer.deviceRefCount++ <= 0)
+    if (EmotePlayer.deviceRefCount === 0)
         EmotePlayer.device = new EmoteDevice();
+    EmotePlayer.deviceRefCount += 1;
 };
 
 EmotePlayer.releaseDevice = () => {
-    if (--sEmotePlayer.deviceRefCount <= 0) {
-        EmotePlayer.device.destroy();
+    // 本项目修改：统一使用 EmotePlayer 的静态引用计数，并防止重复释放导致计数变成负数。
+    if (EmotePlayer.deviceRefCount <= 0) {
+        EmotePlayer.deviceRefCount = 0;
+        return;
+    }
+    EmotePlayer.deviceRefCount -= 1;
+    if (EmotePlayer.deviceRefCount === 0) {
+        const device = EmotePlayer.device;
         EmotePlayer.device = null;
+        device?.destroy();
     }
 };
